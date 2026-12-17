@@ -12,7 +12,11 @@ export class HTMLExporter {
 		this.settings = settings;
 	}
 
-	async export(file: TFile): Promise<ExportResult> {
+	/**
+	 * Export one note. `subDir` (vault-relative, inside the output
+	 * directory) is used by batch export to mirror the folder structure.
+	 */
+	async export(file: TFile, subDir = ""): Promise<ExportResult> {
 		try {
 			const processor = new MarkdownProcessor(this.app, this.settings);
 
@@ -25,7 +29,7 @@ export class HTMLExporter {
 
 			const outputPath = await writeExport(
 				this.app,
-				this.settings.outputDir,
+				joinOutputDir(this.settings.outputDir, subDir),
 				`${file.basename}.html`,
 				fullHTML
 			);
@@ -56,6 +60,14 @@ export function resolveOutputDir(outputDir: string): string {
 		throw new Error("The output directory must be inside the vault.");
 	}
 	return normalized === "/" ? "" : normalized;
+}
+
+/** Append a vault-relative subfolder to the configured output directory. */
+export function joinOutputDir(outputDir: string, subDir: string): string {
+	const base = resolveOutputDir(outputDir);
+	const sub = (subDir || "").replace(/^\/+|\/+$/g, "");
+	if (!sub) return base;
+	return base ? `${base}/${sub}` : sub;
 }
 
 /**

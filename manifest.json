@@ -1,9 +1,9 @@
 {
 	"id": "arcadia-publisher",
 	"name": "Arcadia Publisher",
-	"version": "1.0.9",
+	"version": "1.1.0",
 	"minAppVersion": "1.4.0",
-	"description": "Export notes to PDF or HTML with embedded images, an optional table of contents, and a frontmatter title block.",
+	"description": "Export notes to PDF. Premium adds HTML export, batch folder export, a table of contents, a title block, and page size and font options.",
 	"author": "Peter J. Carter",
 	"authorUrl": "https://theologyinfocus.org",
 	"isDesktopOnly": true

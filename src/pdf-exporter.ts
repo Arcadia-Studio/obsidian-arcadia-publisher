@@ -3,7 +3,7 @@ import { pathToFileURL } from "url";
 import { ArcadiaPublisherSettings, ExportResult } from "./types";
 import { MarkdownProcessor } from "./markdown-processor";
 import { getDocumentCSS, getHTMLTemplate } from "./templates";
-import { writeExport } from "./html-exporter";
+import { joinOutputDir, writeExport } from "./html-exporter";
 
 /** Minimal type for Electron BrowserWindow used in PDF rendering */
 interface ElectronBrowserWindowConstructor {
@@ -30,7 +30,11 @@ export class PDFExporter {
 		this.settings = settings;
 	}
 
-	async export(file: TFile): Promise<ExportResult> {
+	/**
+	 * Export one note. `subDir` (vault-relative, inside the output
+	 * directory) is used by batch export to mirror the folder structure.
+	 */
+	async export(file: TFile, subDir = ""): Promise<ExportResult> {
 		try {
 			const processor = new MarkdownProcessor(this.app, this.settings);
 
@@ -47,7 +51,7 @@ export class PDFExporter {
 
 			const outputPath = await writeExport(
 				this.app,
-				this.settings.outputDir,
+				joinOutputDir(this.settings.outputDir, subDir),
 				`${file.basename}.pdf`,
 				pdfBuffer
 			);

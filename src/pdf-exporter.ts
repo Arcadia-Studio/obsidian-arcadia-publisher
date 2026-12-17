@@ -1,9 +1,9 @@
-import { App, FileSystemAdapter, TFile, normalizePath } from "obsidian";
+import { App, FileSystemAdapter, Platform, TFile, normalizePath } from "obsidian";
 import { pathToFileURL } from "url";
 import { ArcadiaPublisherSettings, ExportResult } from "./types";
 import { MarkdownProcessor } from "./markdown-processor";
 import { getDocumentCSS, getHTMLTemplate } from "./templates";
-import { ensureDirectory, resolveOutputDir } from "./html-exporter";
+import { writeExport } from "./html-exporter";
 
 /** Minimal type for Electron BrowserWindow used in PDF rendering */
 interface ElectronBrowserWindowConstructor {
@@ -11,7 +11,7 @@ interface ElectronBrowserWindowConstructor {
 }
 
 interface ElectronBrowserWindowInstance {
-	loadURL(url: string): void;
+	loadURL(url: string): Promise<void>;
 	destroy(): void;
 	webContents: {
 		on(event: string, listener: (...args: never[]) => void): void;
@@ -34,38 +34,23 @@ export class PDFExporter {
 		try {
 			const processor = new MarkdownProcessor(this.app, this.settings);
 
-			// Get the processed body HTML
-			const bodyContent = await processor.process(file);
-
-			// Get the document CSS
-			const css = getDocumentCSS(this.settings);
-
-			// Build the title
-			const rawContent = await this.app.vault.read(file);
-			const metadata = processor.getMetadata(rawContent, file);
-			const title = metadata.title;
+			// Render the body and read the title from frontmatter or filename
+			const { html: bodyContent, metadata } = await processor.process(file);
 
 			// Assemble full HTML document
-			const fullHTML = getHTMLTemplate(title, css, bodyContent);
+			const css = getDocumentCSS(this.settings);
+			const fullHTML = getHTMLTemplate(metadata.title, css, bodyContent);
 
 			// Render and print through a hidden Electron window
 			const pageSizeName = this.settings.pageSize === "a4" ? "A4" : "Letter";
 			const pdfBuffer = await this.renderToPDF(fullHTML, pageSizeName);
 
-			// Ensure output directory exists
-			const outputDir = resolveOutputDir(this.settings.outputDir);
-			await ensureDirectory(this.app, outputDir);
-
-			// Write the PDF file
-			const outputName = `${file.basename}.pdf`;
-			const outputPath = outputDir ? `${outputDir}/${outputName}` : outputName;
-
-			const existingFile = this.app.vault.getAbstractFileByPath(outputPath);
-			if (existingFile instanceof TFile) {
-				await this.app.vault.modifyBinary(existingFile, pdfBuffer);
-			} else {
-				await this.app.vault.createBinary(outputPath, pdfBuffer);
-			}
+			const outputPath = await writeExport(
+				this.app,
+				this.settings.outputDir,
+				`${file.basename}.pdf`,
+				pdfBuffer
+			);
 
 			return {
 				success: true,
@@ -81,6 +66,10 @@ export class PDFExporter {
 	}
 
 	private async renderToPDF(html: string, pageSizeName: "A4" | "Letter"): Promise<ArrayBuffer> {
+		if (!Platform.isDesktopApp) {
+			throw new Error("PDF rendering is only available in the Obsidian desktop app.");
+		}
+
 		// Access Electron's BrowserWindow through the remote module.
 		// Electron remote is only available at runtime in Obsidian's desktop environment.
 		// eslint-disable-next-line @typescript-eslint/no-require-imports -- Electron modules must be loaded via require() at runtime in Obsidian
@@ -99,8 +88,11 @@ export class PDFExporter {
 
 		// Load the document from a temporary file. Chromium caps data: URLs
 		// at about 2 MB, which notes with embedded images exceed quickly.
+		// A unique name per export keeps overlapping exports from
+		// overwriting or deleting each other's temporary file.
+		const tmpId = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
 		const tmpPath = normalizePath(
-			`${this.app.vault.configDir}/arcadia-publisher-print.tmp.html`
+			`${this.app.vault.configDir}/arcadia-publisher-print-${tmpId}.tmp.html`
 		);
 		await adapter.write(tmpPath, html);
 		const fileUrl = pathToFileURL(adapter.getFullPath(tmpPath)).toString();
@@ -115,6 +107,8 @@ export class PDFExporter {
 						nodeIntegration: false,
 						contextIsolation: true,
 						sandbox: true,
+						// The exported document is static; no scripts need to run
+						javascript: false,
 					},
 				});
 
@@ -142,8 +136,12 @@ export class PDFExporter {
 				}, PDF_RENDER_TIMEOUT_MS);
 
 				win.webContents.on("did-finish-load", () => {
+					if (settled) return;
 					// Small delay to let CSS fully render
 					window.setTimeout(() => {
+						// The window is destroyed once settled (timeout or
+						// failure); touching it then would throw.
+						if (settled) return;
 						win.webContents
 							.printToPDF({
 								pageSize: pageSizeName,
@@ -176,7 +174,12 @@ export class PDFExporter {
 					}
 				);
 
-				win.loadURL(fileUrl);
+				// loadURL also rejects when loading fails; did-fail-load
+				// reports the details, so this only prevents an unhandled
+				// rejection and covers failures that emit no event.
+				win.loadURL(fileUrl).catch((err: unknown) => {
+					finish(() => reject(err instanceof Error ? err : new Error(String(err))));
+				});
 			});
 		} finally {
 			try {

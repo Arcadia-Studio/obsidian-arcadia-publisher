@@ -1,8 +1,24 @@
-import { App, Component, FileSystemAdapter, MarkdownRenderer, TFile, normalizePath } from "obsidian";
+import {
+	App,
+	Component,
+	FileSystemAdapter,
+	MarkdownRenderer,
+	TFile,
+	arrayBufferToBase64,
+	getLinkpath,
+	normalizePath,
+	parseYaml,
+} from "obsidian";
 import { ArcadiaPublisherSettings, DocumentMetadata, TOCEntry } from "./types";
 import { escapeHTML } from "./templates";
 
 const IMAGE_EXTENSIONS = ["png", "jpg", "jpeg", "gif", "svg", "webp", "bmp", "avif"];
+
+export interface ProcessedNote {
+	/** Rendered body HTML (header, optional TOC and note content). */
+	html: string;
+	metadata: DocumentMetadata;
+}
 
 export class MarkdownProcessor {
 	private app: App;
@@ -13,7 +29,7 @@ export class MarkdownProcessor {
 		this.settings = settings;
 	}
 
-	async process(file: TFile): Promise<string> {
+	async process(file: TFile): Promise<ProcessedNote> {
 		const content = await this.app.vault.read(file);
 		const { frontmatter, body } = this.splitFrontmatter(content);
 		const metadata = this.extractMetadata(frontmatter, file);
@@ -55,30 +71,45 @@ export class MarkdownProcessor {
 
 			parts.push(`<div class="arcadia-doc-content">${container.innerHTML}</div>`);
 
-			return parts.join("\n");
+			return { html: parts.join("\n"), metadata };
 		} finally {
 			component.unload();
 		}
 	}
 
-	getMetadata(content: string, file: TFile): DocumentMetadata {
-		const { frontmatter } = this.splitFrontmatter(content);
-		return this.extractMetadata(frontmatter, file);
-	}
-
 	private splitFrontmatter(content: string): { frontmatter: Record<string, unknown>; body: string } {
-		const fmRegex = /^---\r?\n([\s\S]*?)\r?\n---\r?\n?/;
+		// An empty block ("---\n---") is matched first so it is stripped
+		// instead of rendered as body text.
+		const fmRegex = /^---\r?\n(?:---|([\s\S]*?)\r?\n---)[ \t]*(?:\r?\n|$)/;
 		const match = content.match(fmRegex);
 
 		if (!match) {
 			return { frontmatter: {}, body: content };
 		}
 
-		const fmRaw = match[1];
+		const fmRaw = match[1] ?? "";
 		const body = content.slice(match[0].length);
-		const frontmatter = this.parseSimpleYAML(fmRaw);
+		const frontmatter = this.parseFrontmatter(fmRaw);
 
 		return { frontmatter, body };
+	}
+
+	/**
+	 * Parse frontmatter with Obsidian's YAML parser so lists, quoted and
+	 * multi-line values behave as they do in Properties. Falls back to the
+	 * lenient line parser when the block is not valid YAML.
+	 */
+	private parseFrontmatter(yaml: string): Record<string, unknown> {
+		if (!yaml.trim()) return {};
+		try {
+			const parsed: unknown = parseYaml(yaml);
+			if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+				return parsed as Record<string, unknown>;
+			}
+		} catch {
+			// Invalid YAML: use the lenient parser below
+		}
+		return this.parseSimpleYAML(yaml);
 	}
 
 	private parseSimpleYAML(yaml: string): Record<string, unknown> {
@@ -121,12 +152,14 @@ export class MarkdownProcessor {
 	}
 
 	private extractMetadata(frontmatter: Record<string, unknown>, file: TFile): DocumentMetadata {
-		const title = (frontmatter.title as string) || file.basename;
-		const author = (frontmatter.author as string) || this.settings.authorName || "";
-		const date = (frontmatter.date as string) || this.formatDate(file.stat.mtime);
-		const description = (frontmatter.description as string) || undefined;
+		// Frontmatter values can be lists, numbers or dates, not just
+		// strings; coerce them so the header never receives a non-string.
+		const title = toText(frontmatter.title) || file.basename;
+		const author = toText(frontmatter.author) || this.settings.authorName || "";
+		const date = toText(frontmatter.date) || this.formatDate(file.stat.mtime);
+		const description = toText(frontmatter.description) || undefined;
 		const tags = Array.isArray(frontmatter.tags)
-			? (frontmatter.tags as string[])
+			? frontmatter.tags.map(toText).filter((t) => t.length > 0)
 			: undefined;
 
 		return { title, author, date, description, tags };
@@ -177,6 +210,11 @@ export class MarkdownProcessor {
 					alt: embed.getAttribute("alt") || src,
 				},
 			});
+			// Keep sizes from embeds such as ![[image.png|300]]
+			for (const attr of ["width", "height"]) {
+				const value = embed.getAttribute(attr);
+				if (value) img.setAttribute(attr, value);
+			}
 			embed.replaceWith(img);
 		}
 	}
@@ -190,14 +228,7 @@ export class MarkdownProcessor {
 
 		try {
 			const arrayBuffer = await this.app.vault.readBinary(imageFile);
-			const bytes = new Uint8Array(arrayBuffer);
-			let binary = "";
-			const chunkSize = 0x8000;
-			for (let i = 0; i < bytes.length; i += chunkSize) {
-				const chunk = bytes.subarray(i, i + chunkSize);
-				binary += String.fromCharCode(...Array.from(chunk));
-			}
-			const base64 = window.btoa(binary);
+			const base64 = arrayBufferToBase64(arrayBuffer);
 			const mimeType = this.getMimeType(ext);
 			return `data:${mimeType};base64,${base64}`;
 		} catch {
@@ -222,8 +253,9 @@ export class MarkdownProcessor {
 			// Keep the raw value if it is not valid percent-encoding
 		}
 
+		// Strip any "#subpath" or "|alias" before resolving the link
 		const dest = this.app.metadataCache.getFirstLinkpathDest(
-			decoded,
+			getLinkpath(decoded),
 			contextFile.path
 		);
 		if (dest) return dest;
@@ -235,12 +267,19 @@ export class MarkdownProcessor {
 	private vaultPathFromResourceUrl(src: string): string | null {
 		try {
 			const url = new URL(src);
-			let full = decodeURIComponent(url.pathname).replace(/\\/g, "/");
-			if (full.startsWith("/")) full = full.slice(1);
+			// Compare without leading slashes: on macOS and Linux the base
+			// path starts with "/", on Windows it starts with a drive letter.
+			const full = decodeURIComponent(url.pathname)
+				.replace(/\\/g, "/")
+				.replace(/^\/+/, "");
 
 			const adapter = this.app.vault.adapter;
 			if (adapter instanceof FileSystemAdapter) {
-				const base = adapter.getBasePath().replace(/\\/g, "/").replace(/\/$/, "");
+				const base = adapter
+					.getBasePath()
+					.replace(/\\/g, "/")
+					.replace(/^\/+/, "")
+					.replace(/\/+$/, "");
 				if (full.toLowerCase().startsWith(`${base.toLowerCase()}/`)) {
 					return normalizePath(full.slice(base.length + 1));
 				}
@@ -330,7 +369,7 @@ export class MarkdownProcessor {
 					html += "</ul></li>";
 				}
 			}
-			html += `<li><a href="#${entry.id}">${escapeHTML(entry.text)}</a>`;
+			html += `<li><a href="#${escapeHTML(entry.id)}">${escapeHTML(entry.text)}</a>`;
 			prev = level;
 		}
 		html += "</li>";
@@ -343,4 +382,18 @@ export class MarkdownProcessor {
 		parts.push("</div>");
 		return parts.join("\n");
 	}
+}
+
+/** Coerce a frontmatter value to display text. */
+function toText(value: unknown): string {
+	if (value === null || value === undefined) return "";
+	if (typeof value === "string") return value.trim();
+	if (typeof value === "number" || typeof value === "boolean") return String(value);
+	if (value instanceof Date) {
+		return isNaN(value.getTime()) ? "" : value.toISOString().slice(0, 10);
+	}
+	if (Array.isArray(value)) {
+		return value.map(toText).filter((v) => v.length > 0).join(", ");
+	}
+	return "";
 }

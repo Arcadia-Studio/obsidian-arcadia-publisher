@@ -493,25 +493,39 @@ var MarkdownProcessor = class {
         parts.push(this.buildTOC(tocEntries));
       }
       parts.push(`<div class="arcadia-doc-content">${container.innerHTML}</div>`);
-      return parts.join("\n");
+      return { html: parts.join("\n"), metadata };
     } finally {
       component.unload();
     }
   }
-  getMetadata(content, file) {
-    const { frontmatter } = this.splitFrontmatter(content);
-    return this.extractMetadata(frontmatter, file);
-  }
   splitFrontmatter(content) {
-    const fmRegex = /^---\r?\n([\s\S]*?)\r?\n---\r?\n?/;
+    var _a;
+    const fmRegex = /^---\r?\n(?:---|([\s\S]*?)\r?\n---)[ \t]*(?:\r?\n|$)/;
     const match = content.match(fmRegex);
     if (!match) {
       return { frontmatter: {}, body: content };
     }
-    const fmRaw = match[1];
+    const fmRaw = (_a = match[1]) != null ? _a : "";
     const body = content.slice(match[0].length);
-    const frontmatter = this.parseSimpleYAML(fmRaw);
+    const frontmatter = this.parseFrontmatter(fmRaw);
     return { frontmatter, body };
+  }
+  /**
+   * Parse frontmatter with Obsidian's YAML parser so lists, quoted and
+   * multi-line values behave as they do in Properties. Falls back to the
+   * lenient line parser when the block is not valid YAML.
+   */
+  parseFrontmatter(yaml) {
+    if (!yaml.trim())
+      return {};
+    try {
+      const parsed = (0, import_obsidian2.parseYaml)(yaml);
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        return parsed;
+      }
+    } catch (e) {
+    }
+    return this.parseSimpleYAML(yaml);
   }
   parseSimpleYAML(yaml) {
     const result = {};
@@ -543,11 +557,11 @@ var MarkdownProcessor = class {
     return result;
   }
   extractMetadata(frontmatter, file) {
-    const title = frontmatter.title || file.basename;
-    const author = frontmatter.author || this.settings.authorName || "";
-    const date = frontmatter.date || this.formatDate(file.stat.mtime);
-    const description = frontmatter.description || void 0;
-    const tags = Array.isArray(frontmatter.tags) ? frontmatter.tags : void 0;
+    const title = toText(frontmatter.title) || file.basename;
+    const author = toText(frontmatter.author) || this.settings.authorName || "";
+    const date = toText(frontmatter.date) || this.formatDate(file.stat.mtime);
+    const description = toText(frontmatter.description) || void 0;
+    const tags = Array.isArray(frontmatter.tags) ? frontmatter.tags.map(toText).filter((t) => t.length > 0) : void 0;
     return { title, author, date, description, tags };
   }
   formatDate(timestamp) {
@@ -605,6 +619,11 @@ var MarkdownProcessor = class {
           alt: embed.getAttribute("alt") || src
         }
       });
+      for (const attr of ["width", "height"]) {
+        const value = embed.getAttribute(attr);
+        if (value)
+          img.setAttribute(attr, value);
+      }
       embed.replaceWith(img);
     }
   }
@@ -617,14 +636,7 @@ var MarkdownProcessor = class {
       return null;
     try {
       const arrayBuffer = await this.app.vault.readBinary(imageFile);
-      const bytes = new Uint8Array(arrayBuffer);
-      let binary = "";
-      const chunkSize = 32768;
-      for (let i = 0; i < bytes.length; i += chunkSize) {
-        const chunk = bytes.subarray(i, i + chunkSize);
-        binary += String.fromCharCode(...Array.from(chunk));
-      }
-      const base64 = window.btoa(binary);
+      const base64 = (0, import_obsidian2.arrayBufferToBase64)(arrayBuffer);
       const mimeType = this.getMimeType(ext);
       return `data:${mimeType};base64,${base64}`;
     } catch (e) {
@@ -645,7 +657,7 @@ var MarkdownProcessor = class {
     } catch (e) {
     }
     const dest = this.app.metadataCache.getFirstLinkpathDest(
-      decoded,
+      (0, import_obsidian2.getLinkpath)(decoded),
       contextFile.path
     );
     if (dest)
@@ -656,12 +668,10 @@ var MarkdownProcessor = class {
   vaultPathFromResourceUrl(src) {
     try {
       const url = new URL(src);
-      let full = decodeURIComponent(url.pathname).replace(/\\/g, "/");
-      if (full.startsWith("/"))
-        full = full.slice(1);
+      const full = decodeURIComponent(url.pathname).replace(/\\/g, "/").replace(/^\/+/, "");
       const adapter = this.app.vault.adapter;
       if (adapter instanceof import_obsidian2.FileSystemAdapter) {
-        const base = adapter.getBasePath().replace(/\\/g, "/").replace(/\/$/, "");
+        const base = adapter.getBasePath().replace(/\\/g, "/").replace(/^\/+/, "").replace(/\/+$/, "");
         if (full.toLowerCase().startsWith(`${base.toLowerCase()}/`)) {
           return (0, import_obsidian2.normalizePath)(full.slice(base.length + 1));
         }
@@ -739,7 +749,7 @@ var MarkdownProcessor = class {
           html += "</ul></li>";
         }
       }
-      html += `<li><a href="#${entry.id}">${escapeHTML(entry.text)}</a>`;
+      html += `<li><a href="#${escapeHTML(entry.id)}">${escapeHTML(entry.text)}</a>`;
       prev = level;
     }
     html += "</li>";
@@ -752,6 +762,21 @@ var MarkdownProcessor = class {
     return parts.join("\n");
   }
 };
+function toText(value) {
+  if (value === null || value === void 0)
+    return "";
+  if (typeof value === "string")
+    return value.trim();
+  if (typeof value === "number" || typeof value === "boolean")
+    return String(value);
+  if (value instanceof Date) {
+    return isNaN(value.getTime()) ? "" : value.toISOString().slice(0, 10);
+  }
+  if (Array.isArray(value)) {
+    return value.map(toText).filter((v) => v.length > 0).join(", ");
+  }
+  return "";
+}
 
 // src/html-exporter.ts
 var HTMLExporter = class {
@@ -762,22 +787,15 @@ var HTMLExporter = class {
   async export(file) {
     try {
       const processor = new MarkdownProcessor(this.app, this.settings);
-      const bodyContent = await processor.process(file);
+      const { html: bodyContent, metadata } = await processor.process(file);
       const css = getDocumentCSS(this.settings);
-      const rawContent = await this.app.vault.read(file);
-      const metadata = processor.getMetadata(rawContent, file);
-      const title = metadata.title;
-      const fullHTML = getHTMLTemplate(title, css, bodyContent);
-      const outputDir = resolveOutputDir(this.settings.outputDir);
-      await ensureDirectory(this.app, outputDir);
-      const outputName = `${file.basename}.html`;
-      const outputPath = outputDir ? `${outputDir}/${outputName}` : outputName;
-      const existingFile = this.app.vault.getAbstractFileByPath(outputPath);
-      if (existingFile instanceof import_obsidian3.TFile) {
-        await this.app.vault.modify(existingFile, fullHTML);
-      } else {
-        await this.app.vault.create(outputPath, fullHTML);
-      }
+      const fullHTML = getHTMLTemplate(metadata.title, css, bodyContent);
+      const outputPath = await writeExport(
+        this.app,
+        this.settings.outputDir,
+        `${file.basename}.html`,
+        fullHTML
+      );
       return {
         success: true,
         outputPath
@@ -796,7 +814,31 @@ function resolveOutputDir(outputDir) {
   if (!cleaned || cleaned === "/" || cleaned === ".")
     return "exports";
   const normalized = (0, import_obsidian3.normalizePath)(cleaned);
+  if (normalized.split("/").some((part) => part === "..")) {
+    throw new Error("The output directory must be inside the vault.");
+  }
   return normalized === "/" ? "" : normalized;
+}
+async function writeExport(app, outputDirSetting, outputName, data) {
+  const outputDir = resolveOutputDir(outputDirSetting);
+  await ensureDirectory(app, outputDir);
+  const outputPath = (0, import_obsidian3.normalizePath)(outputDir ? `${outputDir}/${outputName}` : outputName);
+  const existing = app.vault.getAbstractFileByPath(outputPath);
+  if (existing && !(existing instanceof import_obsidian3.TFile)) {
+    throw new Error(`"${outputPath}" is a folder, not a file.`);
+  }
+  if (typeof data === "string") {
+    if (existing) {
+      await app.vault.modify(existing, data);
+    } else {
+      await app.vault.create(outputPath, data);
+    }
+  } else if (existing) {
+    await app.vault.modifyBinary(existing, data);
+  } else {
+    await app.vault.createBinary(outputPath, data);
+  }
+  return outputPath;
 }
 async function ensureDirectory(app, path) {
   if (!path)
@@ -806,6 +848,9 @@ async function ensureDirectory(app, path) {
   for (const part of parts) {
     current = current ? `${current}/${part}` : part;
     const existing = app.vault.getAbstractFileByPath(current);
+    if (existing && !(existing instanceof import_obsidian3.TFolder)) {
+      throw new Error(`Cannot create output folder: "${current}" is a file.`);
+    }
     if (!existing) {
       try {
         await app.vault.createFolder(current);
@@ -831,24 +876,17 @@ var PDFExporter = class {
   async export(file) {
     try {
       const processor = new MarkdownProcessor(this.app, this.settings);
-      const bodyContent = await processor.process(file);
+      const { html: bodyContent, metadata } = await processor.process(file);
       const css = getDocumentCSS(this.settings);
-      const rawContent = await this.app.vault.read(file);
-      const metadata = processor.getMetadata(rawContent, file);
-      const title = metadata.title;
-      const fullHTML = getHTMLTemplate(title, css, bodyContent);
+      const fullHTML = getHTMLTemplate(metadata.title, css, bodyContent);
       const pageSizeName = this.settings.pageSize === "a4" ? "A4" : "Letter";
       const pdfBuffer = await this.renderToPDF(fullHTML, pageSizeName);
-      const outputDir = resolveOutputDir(this.settings.outputDir);
-      await ensureDirectory(this.app, outputDir);
-      const outputName = `${file.basename}.pdf`;
-      const outputPath = outputDir ? `${outputDir}/${outputName}` : outputName;
-      const existingFile = this.app.vault.getAbstractFileByPath(outputPath);
-      if (existingFile instanceof import_obsidian4.TFile) {
-        await this.app.vault.modifyBinary(existingFile, pdfBuffer);
-      } else {
-        await this.app.vault.createBinary(outputPath, pdfBuffer);
-      }
+      const outputPath = await writeExport(
+        this.app,
+        this.settings.outputDir,
+        `${file.basename}.pdf`,
+        pdfBuffer
+      );
       return {
         success: true,
         outputPath
@@ -863,6 +901,9 @@ var PDFExporter = class {
   }
   async renderToPDF(html, pageSizeName) {
     var _a;
+    if (!import_obsidian4.Platform.isDesktopApp) {
+      throw new Error("PDF rendering is only available in the Obsidian desktop app.");
+    }
     const electron = require("electron");
     const BrowserWindow = (_a = electron.remote) == null ? void 0 : _a.BrowserWindow;
     if (!BrowserWindow) {
@@ -872,8 +913,9 @@ var PDFExporter = class {
     if (!(adapter instanceof import_obsidian4.FileSystemAdapter)) {
       throw new Error("PDF export requires a vault stored on the local file system.");
     }
+    const tmpId = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
     const tmpPath = (0, import_obsidian4.normalizePath)(
-      `${this.app.vault.configDir}/arcadia-publisher-print.tmp.html`
+      `${this.app.vault.configDir}/arcadia-publisher-print-${tmpId}.tmp.html`
     );
     await adapter.write(tmpPath, html);
     const fileUrl = (0, import_url.pathToFileURL)(adapter.getFullPath(tmpPath)).toString();
@@ -886,7 +928,9 @@ var PDFExporter = class {
           webPreferences: {
             nodeIntegration: false,
             contextIsolation: true,
-            sandbox: true
+            sandbox: true,
+            // The exported document is static; no scripts need to run
+            javascript: false
           }
         });
         let settled = false;
@@ -911,7 +955,11 @@ var PDFExporter = class {
           );
         }, PDF_RENDER_TIMEOUT_MS);
         win.webContents.on("did-finish-load", () => {
+          if (settled)
+            return;
           window.setTimeout(() => {
+            if (settled)
+              return;
             win.webContents.printToPDF({
               pageSize: pageSizeName,
               printBackground: true,
@@ -938,7 +986,9 @@ var PDFExporter = class {
             );
           }
         );
-        win.loadURL(fileUrl);
+        win.loadURL(fileUrl).catch((err) => {
+          finish(() => reject(err instanceof Error ? err : new Error(String(err))));
+        });
       });
     } finally {
       try {

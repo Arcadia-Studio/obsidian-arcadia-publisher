@@ -54,3 +54,19 @@
 .arcadia-publisher-modal-buttons button {
 	padding: 0.4rem 1.25rem;
 }
+
+/* Premium options shown but locked without a license */
+.arcadia-publisher-locked .setting-item-name,
+.arcadia-publisher-locked .setting-item-description {
+	opacity: 0.6;
+}
+
+.arcadia-publisher-locked-note {
+	margin-bottom: 0.75rem;
+}
+
+/* Premium modal */
+.arcadia-publisher-license-status {
+	color: var(--text-error);
+	min-height: 1.2em;
+}

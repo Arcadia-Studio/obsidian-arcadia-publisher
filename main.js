@@ -28,22 +28,149 @@ __export(main_exports, {
   default: () => ArcadiaPublisherPlugin
 });
 module.exports = __toCommonJS(main_exports);
-var import_obsidian6 = require("obsidian");
+var import_obsidian10 = require("obsidian");
 
 // src/types.ts
 var DEFAULT_SETTINGS = {
   outputDir: "exports",
   defaultFormat: "pdf",
   authorName: "",
-  includeFrontmatter: true,
+  includeFrontmatter: false,
+  includeTOC: false,
+  pageSize: "letter",
+  fontFamily: "serif",
+  batchIncludeSubfolders: false,
+  licenseKey: "",
+  licenseStatus: null,
+  isPro: false
+};
+var FREE_EXPORT_OPTIONS = {
+  includeFrontmatter: false,
   includeTOC: false,
   pageSize: "letter",
   fontFamily: "serif"
 };
+var PREMIUM_FEATURES = {
+  toc: "Table of contents",
+  titleBlock: "Title block",
+  pageSize: "Page size options",
+  font: "Font options",
+  html: "HTML export",
+  batch: "Batch export"
+};
+function effectiveExportSettings(settings, premium) {
+  if (premium)
+    return settings;
+  return { ...settings, ...FREE_EXPORT_OPTIONS };
+}
+function skippedPremiumOptions(settings) {
+  const skipped = [];
+  if (settings.includeFrontmatter !== FREE_EXPORT_OPTIONS.includeFrontmatter)
+    skipped.push("title block");
+  if (settings.includeTOC !== FREE_EXPORT_OPTIONS.includeTOC)
+    skipped.push("table of contents");
+  if (settings.pageSize !== FREE_EXPORT_OPTIONS.pageSize)
+    skipped.push("page size");
+  if (settings.fontFamily !== FREE_EXPORT_OPTIONS.fontFamily)
+    skipped.push("font");
+  return skipped;
+}
 
 // src/settings.ts
+var import_obsidian2 = require("obsidian");
+
+// src/license.ts
 var import_obsidian = require("obsidian");
-var ArcadiaPublisherSettingTab = class extends import_obsidian.PluginSettingTab {
+var PUBLISHER_PRODUCT_ID = 941751;
+var PREMIUM_PURCHASE_URL = "https://arcadia-studio.lemonsqueezy.com";
+var WRONG_PRODUCT_MESSAGE = "This key is for a different product.";
+var LICENSE_CACHE_DURATION = 24 * 60 * 60 * 1e3;
+var OFFLINE_GRACE_PERIOD = 14 * 24 * 60 * 60 * 1e3;
+function isForThisProduct(data) {
+  var _a;
+  const productId = (_a = data.meta) == null ? void 0 : _a.product_id;
+  if (productId === void 0 || productId === null || productId === "")
+    return true;
+  return Number(productId) === PUBLISHER_PRODUCT_ID;
+}
+async function validateLicense(licenseKey) {
+  var _a, _b, _c, _d, _e;
+  let response;
+  try {
+    response = await (0, import_obsidian.requestUrl)({
+      url: "https://api.lemonsqueezy.com/v1/licenses/validate",
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "Accept": "application/json"
+      },
+      // Only the license key is sent
+      body: JSON.stringify({ license_key: licenseKey }),
+      throw: false
+    });
+  } catch (e) {
+    return {
+      valid: false,
+      offline: true,
+      message: "Could not reach the license server.",
+      lastChecked: Date.now()
+    };
+  }
+  let data = null;
+  try {
+    data = (_a = response.json) != null ? _a : null;
+  } catch (e) {
+  }
+  const transient = response.status >= 500 || response.status === 429 || data === null;
+  if (!transient && (data == null ? void 0 : data.valid) === true && !isForThisProduct(data)) {
+    return { valid: false, message: WRONG_PRODUCT_MESSAGE, lastChecked: Date.now() };
+  }
+  if (!transient && (data == null ? void 0 : data.valid) === true) {
+    const now = Date.now();
+    return {
+      valid: true,
+      instanceId: (_b = data.instance) == null ? void 0 : _b.id,
+      customerEmail: (_c = data.meta) == null ? void 0 : _c.customer_email,
+      expiresAt: (_e = (_d = data.license_key) == null ? void 0 : _d.expires_at) != null ? _e : void 0,
+      lastChecked: now,
+      lastValidated: now
+    };
+  }
+  if (!transient && (data == null ? void 0 : data.valid) === false) {
+    const detail = typeof data.error === "string" ? data.error : "License key is invalid or expired.";
+    return { valid: false, message: detail, lastChecked: Date.now() };
+  }
+  return {
+    valid: false,
+    offline: true,
+    message: `License server returned an unexpected response (HTTP ${response.status}). Will retry later.`,
+    lastChecked: Date.now()
+  };
+}
+function isCacheValid(status) {
+  return Date.now() - status.lastChecked < LICENSE_CACHE_DURATION;
+}
+function isPremiumActive(settings) {
+  var _a;
+  const status = settings.licenseStatus;
+  if (!status)
+    return false;
+  if (status.valid)
+    return true;
+  if (status.offline) {
+    const lastValidated = (_a = status.lastValidated) != null ? _a : 0;
+    return lastValidated > 0 && Date.now() - lastValidated < OFFLINE_GRACE_PERIOD;
+  }
+  return false;
+}
+function graceExpiryDate(status) {
+  if (!(status == null ? void 0 : status.offline) || !status.lastValidated)
+    return null;
+  return new Date(status.lastValidated + OFFLINE_GRACE_PERIOD);
+}
+
+// src/settings.ts
+var ArcadiaPublisherSettingTab = class extends import_obsidian2.PluginSettingTab {
   constructor(app, plugin) {
     super(app, plugin);
     this.plugin = plugin;
@@ -51,60 +178,169 @@ var ArcadiaPublisherSettingTab = class extends import_obsidian.PluginSettingTab 
   display() {
     const { containerEl } = this;
     containerEl.empty();
-    new import_obsidian.Setting(containerEl).setName("Output directory").setDesc("Folder for exported files (relative to vault root)").addText(
+    const premium = this.plugin.isPremium();
+    const refresh = () => this.display();
+    new import_obsidian2.Setting(containerEl).setName("Output directory").setDesc("Folder for exported files (relative to vault root)").addText(
       (text) => text.setPlaceholder("exports").setValue(this.plugin.settings.outputDir).onChange(async (value) => {
         const cleaned = value.trim().replace(/\\/g, "/");
         this.plugin.settings.outputDir = cleaned || "exports";
         await this.plugin.saveSettings();
       })
     );
-    new import_obsidian.Setting(containerEl).setName("Default export format").setDesc("Format used when exporting via ribbon icon or quick command").addDropdown(
-      (dropdown) => dropdown.addOption("pdf", "PDF").addOption("html", "HTML").setValue(this.plugin.settings.defaultFormat).onChange(async (value) => {
+    new import_obsidian2.Setting(containerEl).setName("Default export format").setDesc(
+      premium ? "Format used when exporting via ribbon icon or quick command" : "Format used when exporting via ribbon icon or quick command. HTML needs premium."
+    ).addDropdown(
+      (dropdown) => dropdown.addOption("pdf", "PDF").addOption("html", premium ? "HTML" : "HTML (premium)").setValue(premium ? this.plugin.settings.defaultFormat : "pdf").onChange(async (value) => {
+        if (value === "html" && !this.plugin.isPremium()) {
+          dropdown.setValue("pdf");
+          this.plugin.requirePremium(PREMIUM_FEATURES.html, refresh);
+          return;
+        }
         this.plugin.settings.defaultFormat = value;
         await this.plugin.saveSettings();
       })
     );
-    new import_obsidian.Setting(containerEl).setName("Author name").setDesc("Used in document metadata and header").addText(
-      (text) => text.setPlaceholder("Your name").setValue(this.plugin.settings.authorName).onChange(async (value) => {
-        this.plugin.settings.authorName = value;
+    new import_obsidian2.Setting(containerEl).setName("Premium options").setHeading();
+    if (!premium) {
+      containerEl.createEl("p", {
+        text: "These options need a premium license. Free exports use Letter size, the serif font, no title block, and no table of contents. Your choices here are kept and apply once a license is active.",
+        cls: "setting-item-description arcadia-publisher-locked-note"
+      });
+    }
+    const lock = (setting, featureName) => {
+      if (premium)
+        return setting;
+      for (const component of setting.components) {
+        component.setDisabled(true);
+      }
+      setting.settingEl.addClass("arcadia-publisher-locked");
+      setting.addExtraButton(
+        (btn) => btn.setIcon("lock").setTooltip(`${featureName} needs premium`).onClick(() => {
+          this.plugin.requirePremium(featureName, refresh);
+        })
+      );
+      return setting;
+    };
+    lock(
+      new import_obsidian2.Setting(containerEl).setName("Include title block").setDesc("Show title, author, and date at the top of exported documents").addToggle(
+        (toggle) => toggle.setValue(this.plugin.settings.includeFrontmatter).onChange(async (value) => {
+          this.plugin.settings.includeFrontmatter = value;
+          await this.plugin.saveSettings();
+        })
+      ),
+      PREMIUM_FEATURES.titleBlock
+    );
+    lock(
+      new import_obsidian2.Setting(containerEl).setName("Author name").setDesc("Shown in the title block when the note has no author frontmatter field").addText(
+        (text) => text.setPlaceholder("Your name").setValue(this.plugin.settings.authorName).onChange(async (value) => {
+          this.plugin.settings.authorName = value;
+          await this.plugin.saveSettings();
+        })
+      ),
+      PREMIUM_FEATURES.titleBlock
+    );
+    lock(
+      new import_obsidian2.Setting(containerEl).setName("Include table of contents").setDesc("Generate a linked table of contents from headings").addToggle(
+        (toggle) => toggle.setValue(this.plugin.settings.includeTOC).onChange(async (value) => {
+          this.plugin.settings.includeTOC = value;
+          await this.plugin.saveSettings();
+        })
+      ),
+      PREMIUM_FEATURES.toc
+    );
+    lock(
+      new import_obsidian2.Setting(containerEl).setName("Page size").setDesc("Paper size for PDF export").addDropdown(
+        (dropdown) => dropdown.addOption("letter", "Letter (8.5 x 11 in)").addOption("a4", "A4 (210 x 297 mm)").setValue(this.plugin.settings.pageSize).onChange(async (value) => {
+          this.plugin.settings.pageSize = value;
+          await this.plugin.saveSettings();
+        })
+      ),
+      PREMIUM_FEATURES.pageSize
+    );
+    lock(
+      new import_obsidian2.Setting(containerEl).setName("Font family").setDesc("Primary font for exported documents").addDropdown(
+        (dropdown) => dropdown.addOption("serif", "Serif (Georgia)").addOption("sans", "Sans-serif (system UI)").addOption("mono", "Monospace (Consolas)").setValue(this.plugin.settings.fontFamily).onChange(async (value) => {
+          this.plugin.settings.fontFamily = value;
+          await this.plugin.saveSettings();
+        })
+      ),
+      PREMIUM_FEATURES.font
+    );
+    lock(
+      new import_obsidian2.Setting(containerEl).setName("Batch export").setDesc(
+        'Export every note in a folder to PDF or HTML. Run "Export folder..." from the command palette, or right-click a folder.'
+      ),
+      PREMIUM_FEATURES.batch
+    );
+    new import_obsidian2.Setting(containerEl).setName("License").setHeading();
+    containerEl.createEl("p", {
+      text: "Premium unlocks HTML export, batch export, the table of contents, the title block, and page size and font options. License checks send only your license key to api.lemonsqueezy.com.",
+      cls: "setting-item-description"
+    });
+    const status = this.plugin.settings.licenseStatus;
+    let statusDesc;
+    if (status == null ? void 0 : status.valid) {
+      statusDesc = `Active${status.customerEmail ? ` (${status.customerEmail})` : ""}${status.expiresAt ? `, expires ${status.expiresAt}` : ""}`;
+    } else if ((status == null ? void 0 : status.offline) && premium) {
+      const expiry = graceExpiryDate(status);
+      statusDesc = `Active (license server unreachable, grace period until ${expiry ? expiry.toLocaleDateString() : "revalidation"})`;
+    } else if (status == null ? void 0 : status.offline) {
+      statusDesc = "Could not reach the license server. Premium features are paused until the license can be revalidated.";
+    } else if (status) {
+      statusDesc = status.message || "Invalid or expired. Check your key and click Validate.";
+    } else {
+      statusDesc = "No active license. Enter your license key and click Validate.";
+    }
+    containerEl.createEl("p", {
+      text: `License status: ${statusDesc}`,
+      cls: premium ? "mod-success" : "mod-warning"
+    });
+    new import_obsidian2.Setting(containerEl).setName("License key").setDesc("Enter your license key to activate premium features.").addText((text) => {
+      text.setPlaceholder("xxxx-xxxx-xxxx-xxxx").setValue(this.plugin.settings.licenseKey).onChange(async (value) => {
+        const key = value.trim();
+        if (key === this.plugin.settings.licenseKey)
+          return;
+        this.plugin.settings.licenseKey = key;
+        this.plugin.settings.licenseStatus = null;
+        this.plugin.settings.isPro = false;
         await this.plugin.saveSettings();
+      });
+    }).addButton(
+      (btn) => btn.setButtonText("Validate").setCta().onClick(async () => {
+        const key = this.plugin.settings.licenseKey.trim();
+        if (!key) {
+          new import_obsidian2.Notice("Enter a license key first.");
+          return;
+        }
+        btn.setButtonText("Checking...").setDisabled(true);
+        const result = await this.plugin.refreshLicense();
+        btn.setButtonText("Validate").setDisabled(false);
+        if (result == null ? void 0 : result.valid) {
+          new import_obsidian2.Notice("License validated. Premium features unlocked.");
+        } else if (result == null ? void 0 : result.offline) {
+          new import_obsidian2.Notice("Could not reach the license server. Check your connection and try again.");
+        } else {
+          new import_obsidian2.Notice((result == null ? void 0 : result.message) || "License key is invalid or expired.");
+        }
+        this.display();
       })
     );
-    new import_obsidian.Setting(containerEl).setName("Include frontmatter header").setDesc("Show title, author, and date at the top of exported documents").addToggle(
-      (toggle) => toggle.setValue(this.plugin.settings.includeFrontmatter).onChange(async (value) => {
-        this.plugin.settings.includeFrontmatter = value;
-        await this.plugin.saveSettings();
-      })
-    );
-    new import_obsidian.Setting(containerEl).setName("Include table of contents").setDesc("Generate a table of contents from headings").addToggle(
-      (toggle) => toggle.setValue(this.plugin.settings.includeTOC).onChange(async (value) => {
-        this.plugin.settings.includeTOC = value;
-        await this.plugin.saveSettings();
-      })
-    );
-    new import_obsidian.Setting(containerEl).setName("Page size").setDesc("Paper size for PDF export").addDropdown(
-      (dropdown) => dropdown.addOption("letter", "Letter (8.5 x 11 in)").addOption("a4", "A4 (210 x 297 mm)").setValue(this.plugin.settings.pageSize).onChange(async (value) => {
-        this.plugin.settings.pageSize = value;
-        await this.plugin.saveSettings();
-      })
-    );
-    new import_obsidian.Setting(containerEl).setName("Font family").setDesc("Primary font for exported documents").addDropdown(
-      (dropdown) => dropdown.addOption("serif", "Serif (Georgia)").addOption("sans", "Sans-serif (system UI)").addOption("mono", "Monospace (Consolas)").setValue(this.plugin.settings.fontFamily).onChange(async (value) => {
-        this.plugin.settings.fontFamily = value;
-        await this.plugin.saveSettings();
+    new import_obsidian2.Setting(containerEl).addButton(
+      (btn) => btn.setButtonText("Get premium").onClick(() => {
+        window.open(PREMIUM_PURCHASE_URL, "_blank");
       })
     );
   }
 };
 
 // src/export-modal.ts
-var import_obsidian5 = require("obsidian");
+var import_obsidian6 = require("obsidian");
 
 // src/html-exporter.ts
-var import_obsidian3 = require("obsidian");
+var import_obsidian4 = require("obsidian");
 
 // src/markdown-processor.ts
-var import_obsidian2 = require("obsidian");
+var import_obsidian3 = require("obsidian");
 
 // src/templates.ts
 var FONT_STACKS = {
@@ -473,10 +709,10 @@ var MarkdownProcessor = class {
     const { frontmatter, body } = this.splitFrontmatter(content);
     const metadata = this.extractMetadata(frontmatter, file);
     const container = createDiv();
-    const component = new import_obsidian2.Component();
+    const component = new import_obsidian3.Component();
     component.load();
     try {
-      await import_obsidian2.MarkdownRenderer.render(
+      await import_obsidian3.MarkdownRenderer.render(
         this.app,
         body,
         container,
@@ -519,7 +755,7 @@ var MarkdownProcessor = class {
     if (!yaml.trim())
       return {};
     try {
-      const parsed = (0, import_obsidian2.parseYaml)(yaml);
+      const parsed = (0, import_obsidian3.parseYaml)(yaml);
       if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
         return parsed;
       }
@@ -636,7 +872,7 @@ var MarkdownProcessor = class {
       return null;
     try {
       const arrayBuffer = await this.app.vault.readBinary(imageFile);
-      const base64 = (0, import_obsidian2.arrayBufferToBase64)(arrayBuffer);
+      const base64 = (0, import_obsidian3.arrayBufferToBase64)(arrayBuffer);
       const mimeType = this.getMimeType(ext);
       return `data:${mimeType};base64,${base64}`;
     } catch (e) {
@@ -649,7 +885,7 @@ var MarkdownProcessor = class {
       if (!rel)
         return null;
       const file = this.app.vault.getAbstractFileByPath(rel);
-      return file instanceof import_obsidian2.TFile ? file : null;
+      return file instanceof import_obsidian3.TFile ? file : null;
     }
     let decoded = src;
     try {
@@ -657,23 +893,23 @@ var MarkdownProcessor = class {
     } catch (e) {
     }
     const dest = this.app.metadataCache.getFirstLinkpathDest(
-      (0, import_obsidian2.getLinkpath)(decoded),
+      (0, import_obsidian3.getLinkpath)(decoded),
       contextFile.path
     );
     if (dest)
       return dest;
-    const byPath = this.app.vault.getAbstractFileByPath((0, import_obsidian2.normalizePath)(decoded));
-    return byPath instanceof import_obsidian2.TFile ? byPath : null;
+    const byPath = this.app.vault.getAbstractFileByPath((0, import_obsidian3.normalizePath)(decoded));
+    return byPath instanceof import_obsidian3.TFile ? byPath : null;
   }
   vaultPathFromResourceUrl(src) {
     try {
       const url = new URL(src);
       const full = decodeURIComponent(url.pathname).replace(/\\/g, "/").replace(/^\/+/, "");
       const adapter = this.app.vault.adapter;
-      if (adapter instanceof import_obsidian2.FileSystemAdapter) {
+      if (adapter instanceof import_obsidian3.FileSystemAdapter) {
         const base = adapter.getBasePath().replace(/\\/g, "/").replace(/^\/+/, "").replace(/\/+$/, "");
         if (full.toLowerCase().startsWith(`${base.toLowerCase()}/`)) {
-          return (0, import_obsidian2.normalizePath)(full.slice(base.length + 1));
+          return (0, import_obsidian3.normalizePath)(full.slice(base.length + 1));
         }
       }
       return null;
@@ -784,7 +1020,11 @@ var HTMLExporter = class {
     this.app = app;
     this.settings = settings;
   }
-  async export(file) {
+  /**
+   * Export one note. `subDir` (vault-relative, inside the output
+   * directory) is used by batch export to mirror the folder structure.
+   */
+  async export(file, subDir = "") {
     try {
       const processor = new MarkdownProcessor(this.app, this.settings);
       const { html: bodyContent, metadata } = await processor.process(file);
@@ -792,7 +1032,7 @@ var HTMLExporter = class {
       const fullHTML = getHTMLTemplate(metadata.title, css, bodyContent);
       const outputPath = await writeExport(
         this.app,
-        this.settings.outputDir,
+        joinOutputDir(this.settings.outputDir, subDir),
         `${file.basename}.html`,
         fullHTML
       );
@@ -813,18 +1053,25 @@ function resolveOutputDir(outputDir) {
   const cleaned = (outputDir || "").trim().replace(/\\/g, "/");
   if (!cleaned || cleaned === "/" || cleaned === ".")
     return "exports";
-  const normalized = (0, import_obsidian3.normalizePath)(cleaned);
+  const normalized = (0, import_obsidian4.normalizePath)(cleaned);
   if (normalized.split("/").some((part) => part === "..")) {
     throw new Error("The output directory must be inside the vault.");
   }
   return normalized === "/" ? "" : normalized;
 }
+function joinOutputDir(outputDir, subDir) {
+  const base = resolveOutputDir(outputDir);
+  const sub = (subDir || "").replace(/^\/+|\/+$/g, "");
+  if (!sub)
+    return base;
+  return base ? `${base}/${sub}` : sub;
+}
 async function writeExport(app, outputDirSetting, outputName, data) {
   const outputDir = resolveOutputDir(outputDirSetting);
   await ensureDirectory(app, outputDir);
-  const outputPath = (0, import_obsidian3.normalizePath)(outputDir ? `${outputDir}/${outputName}` : outputName);
+  const outputPath = (0, import_obsidian4.normalizePath)(outputDir ? `${outputDir}/${outputName}` : outputName);
   const existing = app.vault.getAbstractFileByPath(outputPath);
-  if (existing && !(existing instanceof import_obsidian3.TFile)) {
+  if (existing && !(existing instanceof import_obsidian4.TFile)) {
     throw new Error(`"${outputPath}" is a folder, not a file.`);
   }
   if (typeof data === "string") {
@@ -848,7 +1095,7 @@ async function ensureDirectory(app, path) {
   for (const part of parts) {
     current = current ? `${current}/${part}` : part;
     const existing = app.vault.getAbstractFileByPath(current);
-    if (existing && !(existing instanceof import_obsidian3.TFolder)) {
+    if (existing && !(existing instanceof import_obsidian4.TFolder)) {
       throw new Error(`Cannot create output folder: "${current}" is a file.`);
     }
     if (!existing) {
@@ -865,7 +1112,7 @@ async function ensureDirectory(app, path) {
 }
 
 // src/pdf-exporter.ts
-var import_obsidian4 = require("obsidian");
+var import_obsidian5 = require("obsidian");
 var import_url = require("url");
 var PDF_RENDER_TIMEOUT_MS = 45e3;
 var PDFExporter = class {
@@ -873,7 +1120,11 @@ var PDFExporter = class {
     this.app = app;
     this.settings = settings;
   }
-  async export(file) {
+  /**
+   * Export one note. `subDir` (vault-relative, inside the output
+   * directory) is used by batch export to mirror the folder structure.
+   */
+  async export(file, subDir = "") {
     try {
       const processor = new MarkdownProcessor(this.app, this.settings);
       const { html: bodyContent, metadata } = await processor.process(file);
@@ -883,7 +1134,7 @@ var PDFExporter = class {
       const pdfBuffer = await this.renderToPDF(fullHTML, pageSizeName);
       const outputPath = await writeExport(
         this.app,
-        this.settings.outputDir,
+        joinOutputDir(this.settings.outputDir, subDir),
         `${file.basename}.pdf`,
         pdfBuffer
       );
@@ -901,7 +1152,7 @@ var PDFExporter = class {
   }
   async renderToPDF(html, pageSizeName) {
     var _a;
-    if (!import_obsidian4.Platform.isDesktopApp) {
+    if (!import_obsidian5.Platform.isDesktopApp) {
       throw new Error("PDF rendering is only available in the Obsidian desktop app.");
     }
     const electron = require("electron");
@@ -910,11 +1161,11 @@ var PDFExporter = class {
       throw new Error("PDF rendering is only available in the Obsidian desktop app.");
     }
     const adapter = this.app.vault.adapter;
-    if (!(adapter instanceof import_obsidian4.FileSystemAdapter)) {
+    if (!(adapter instanceof import_obsidian5.FileSystemAdapter)) {
       throw new Error("PDF export requires a vault stored on the local file system.");
     }
     const tmpId = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
-    const tmpPath = (0, import_obsidian4.normalizePath)(
+    const tmpPath = (0, import_obsidian5.normalizePath)(
       `${this.app.vault.configDir}/arcadia-publisher-print-${tmpId}.tmp.html`
     );
     await adapter.write(tmpPath, html);
@@ -1000,24 +1251,40 @@ var PDFExporter = class {
 };
 
 // src/export-modal.ts
-var ExportModal = class extends import_obsidian5.Modal {
-  constructor(app, file, settings) {
+var ExportModal = class extends import_obsidian6.Modal {
+  constructor(app, file, plugin) {
     super(app);
     this.exporting = false;
     this.file = file;
-    this.settings = settings;
-    this.selectedFormat = settings.defaultFormat;
+    this.plugin = plugin;
+    this.settings = plugin.exportSettings();
+    this.selectedFormat = plugin.settings.defaultFormat === "html" && plugin.isPremium() ? "html" : "pdf";
   }
   onOpen() {
+    this.render();
+  }
+  render() {
     const { contentEl } = this;
+    contentEl.empty();
+    this.settings = this.plugin.exportSettings();
+    const premium = this.plugin.isPremium();
     contentEl.addClass("arcadia-publisher-modal");
     this.titleEl.setText("Export note");
     contentEl.createEl("p", {
       text: this.file.basename,
       cls: "arcadia-publisher-modal-filename"
     });
-    new import_obsidian5.Setting(contentEl).setName("Export format").addDropdown(
-      (dropdown) => dropdown.addOption("pdf", "PDF").addOption("html", "HTML").setValue(this.selectedFormat).onChange((value) => {
+    new import_obsidian6.Setting(contentEl).setName("Export format").addDropdown(
+      (dropdown) => dropdown.addOption("pdf", "PDF").addOption("html", premium ? "HTML" : "HTML (premium)").setValue(this.selectedFormat).onChange((value) => {
+        if (value === "html" && !this.plugin.isPremium()) {
+          dropdown.setValue("pdf");
+          this.selectedFormat = "pdf";
+          this.plugin.requirePremium(PREMIUM_FEATURES.html, () => {
+            this.selectedFormat = "html";
+            this.render();
+          });
+          return;
+        }
         this.selectedFormat = value;
       })
     );
@@ -1034,8 +1301,16 @@ var ExportModal = class extends import_obsidian5.Modal {
       text: `Font: ${this.settings.fontFamily}`
     });
     summaryEl.createEl("p", {
+      text: `Title block: ${this.settings.includeFrontmatter ? "yes" : "no"}`
+    });
+    summaryEl.createEl("p", {
       text: `Table of contents: ${this.settings.includeTOC ? "yes" : "no"}`
     });
+    if (!premium) {
+      summaryEl.createEl("p", {
+        text: "Free export: Letter size, serif font, no title block or table of contents. Premium unlocks these options and HTML export."
+      });
+    }
     const progressEl = contentEl.createDiv({
       cls: "arcadia-publisher-modal-progress"
     });
@@ -1062,19 +1337,20 @@ var ExportModal = class extends import_obsidian5.Modal {
         try {
           const result = await this.runExport();
           if (result.success) {
-            new import_obsidian5.Notice(
+            new import_obsidian6.Notice(
               `Exported to ${result.outputPath}`,
               5e3
             );
+            this.plugin.noteSkippedOptions();
           } else {
-            new import_obsidian5.Notice(
+            new import_obsidian6.Notice(
               `Export failed: ${result.error}`,
               8e3
             );
           }
         } catch (err) {
           const msg = err instanceof Error ? err.message : String(err);
-          new import_obsidian5.Notice(`Export error: ${msg}`, 8e3);
+          new import_obsidian6.Notice(`Export error: ${msg}`, 8e3);
         }
         this.close();
       })();
@@ -1088,7 +1364,11 @@ var ExportModal = class extends import_obsidian5.Modal {
     contentEl.empty();
   }
   async runExport() {
+    this.settings = this.plugin.exportSettings();
     if (this.selectedFormat === "html") {
+      if (!this.plugin.isPremium()) {
+        return { success: false, error: "HTML export needs a premium license." };
+      }
       const exporter = new HTMLExporter(this.app, this.settings);
       return exporter.export(this.file);
     } else {
@@ -1098,11 +1378,227 @@ var ExportModal = class extends import_obsidian5.Modal {
   }
 };
 
+// src/batch-modal.ts
+var import_obsidian8 = require("obsidian");
+
+// src/batch-export.ts
+var import_obsidian7 = require("obsidian");
+function collectNotes(folder, includeSubfolders) {
+  const notes = [];
+  const walk = (current) => {
+    for (const child of current.children) {
+      if (child instanceof import_obsidian7.TFile && child.extension === "md") {
+        notes.push(child);
+      } else if (includeSubfolders && child instanceof import_obsidian7.TFolder) {
+        walk(child);
+      }
+    }
+  };
+  walk(folder);
+  return notes.sort((a, b) => a.path.localeCompare(b.path));
+}
+async function runBatchExport(app, settings, folder, format, includeSubfolders) {
+  var _a, _b, _c;
+  const notes = collectNotes(folder, includeSubfolders);
+  const result = { exported: 0, failed: [], cancelled: false };
+  if (notes.length === 0)
+    return result;
+  const folderName = folder.isRoot() ? "vault" : folder.name;
+  const prefix = folder.isRoot() ? "" : `${folder.path}/`;
+  const fragment = createFragment();
+  const progressEl = fragment.createDiv({ text: "Starting batch export..." });
+  const cancelBtn = fragment.createEl("button", { text: "Cancel" });
+  cancelBtn.addEventListener("click", (evt) => {
+    evt.stopPropagation();
+    result.cancelled = true;
+    cancelBtn.disabled = true;
+    cancelBtn.textContent = "Cancelling...";
+  });
+  const notice = new import_obsidian7.Notice(fragment, 0);
+  const exporter = format === "html" ? new HTMLExporter(app, settings) : new PDFExporter(app, settings);
+  try {
+    for (let i = 0; i < notes.length; i++) {
+      if (result.cancelled)
+        break;
+      const note = notes[i];
+      progressEl.setText(
+        `Exporting ${i + 1} of ${notes.length} to ${format.toUpperCase()}: ${note.basename}`
+      );
+      const parentPath = (_b = (_a = note.parent) == null ? void 0 : _a.path) != null ? _b : "";
+      const atTop = parentPath === folder.path || parentPath === "/";
+      const relative = !atTop && parentPath.startsWith(prefix) ? parentPath.slice(prefix.length) : "";
+      const subDir = relative ? `${folderName}/${relative}` : folderName;
+      try {
+        const res = await exporter.export(note, subDir);
+        if (res.success) {
+          result.exported++;
+        } else {
+          result.failed.push({ path: note.path, error: (_c = res.error) != null ? _c : "Unknown error" });
+        }
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        result.failed.push({ path: note.path, error: msg });
+      }
+    }
+  } finally {
+    notice.hide();
+  }
+  return result;
+}
+
+// src/batch-modal.ts
+var FolderSuggestModal = class extends import_obsidian8.FuzzySuggestModal {
+  constructor(app, onChoose) {
+    super(app);
+    this.onChoose = onChoose;
+    this.setPlaceholder("Choose a folder to export");
+  }
+  getItems() {
+    return this.app.vault.getAllLoadedFiles().filter((f) => f instanceof import_obsidian8.TFolder);
+  }
+  getItemText(folder) {
+    return folder.isRoot() ? "/" : folder.path;
+  }
+  onChooseItem(folder) {
+    this.onChoose(folder);
+  }
+};
+var BatchExportModal = class extends import_obsidian8.Modal {
+  constructor(app, plugin, folder) {
+    super(app);
+    this.plugin = plugin;
+    this.folder = folder;
+    this.format = plugin.settings.defaultFormat;
+    this.includeSubfolders = plugin.settings.batchIncludeSubfolders;
+  }
+  onOpen() {
+    this.render();
+  }
+  render() {
+    const { contentEl } = this;
+    contentEl.empty();
+    contentEl.addClass("arcadia-publisher-modal");
+    this.titleEl.setText("Export folder");
+    new import_obsidian8.Setting(contentEl).setName("Folder").setDesc(this.folder.isRoot() ? "/ (whole vault)" : this.folder.path).addButton(
+      (btn) => btn.setButtonText("Change...").onClick(() => {
+        new FolderSuggestModal(this.app, (folder) => {
+          this.folder = folder;
+          this.render();
+        }).open();
+      })
+    );
+    new import_obsidian8.Setting(contentEl).setName("Include subfolders").setDesc("Also export notes in folders inside this one, keeping the folder structure").addToggle(
+      (toggle) => toggle.setValue(this.includeSubfolders).onChange(async (value) => {
+        this.includeSubfolders = value;
+        this.plugin.settings.batchIncludeSubfolders = value;
+        await this.plugin.saveSettings();
+        this.render();
+      })
+    );
+    new import_obsidian8.Setting(contentEl).setName("Export format").addDropdown(
+      (dropdown) => dropdown.addOption("pdf", "PDF").addOption("html", "HTML").setValue(this.format).onChange((value) => {
+        this.format = value;
+      })
+    );
+    const count = collectNotes(this.folder, this.includeSubfolders).length;
+    const folderName = this.folder.isRoot() ? "vault" : this.folder.name;
+    contentEl.createDiv({ cls: "arcadia-publisher-modal-summary" }, (summary) => {
+      summary.createEl("p", { text: `Notes to export: ${count}` });
+      summary.createEl("p", {
+        text: `Output: ${this.plugin.settings.outputDir}/${folderName}/`
+      });
+    });
+    const buttons = contentEl.createDiv({ cls: "arcadia-publisher-modal-buttons" });
+    const exportBtn = buttons.createEl("button", { text: "Export", cls: "mod-cta" });
+    exportBtn.disabled = count === 0;
+    buttons.createEl("button", { text: "Cancel" }).addEventListener("click", () => this.close());
+    exportBtn.addEventListener("click", () => {
+      this.close();
+      void this.plugin.exportFolder(this.folder, this.format, this.includeSubfolders);
+    });
+  }
+  onClose() {
+    this.contentEl.empty();
+  }
+};
+
+// src/premium-modal.ts
+var import_obsidian9 = require("obsidian");
+var PremiumModal = class extends import_obsidian9.Modal {
+  constructor(app, plugin, featureName, onActivated) {
+    super(app);
+    this.statusEl = null;
+    this.plugin = plugin;
+    this.featureName = featureName;
+    this.onActivated = onActivated;
+  }
+  onOpen() {
+    const { contentEl } = this;
+    this.titleEl.setText("Premium feature");
+    contentEl.createEl("p", {
+      text: `${this.featureName} is part of Arcadia Publisher premium.`
+    });
+    contentEl.createEl("p", {
+      text: "Premium adds HTML export, batch export of a folder, a table of contents, a title block, and page size and font options. Enter a license key to unlock them, or get one below.",
+      cls: "setting-item-description"
+    });
+    let enteredKey = "";
+    new import_obsidian9.Setting(contentEl).setName("License key").setDesc("Paste the key from your purchase email").addText((text) => {
+      text.setPlaceholder("xxxx-xxxx-xxxx-xxxx").onChange((value) => {
+        enteredKey = value.trim();
+      });
+    }).addButton(
+      (btn) => btn.setButtonText("Activate").setCta().onClick(() => {
+        void (async () => {
+          var _a;
+          if (!enteredKey) {
+            this.showStatus("Enter a license key first.");
+            return;
+          }
+          btn.setButtonText("Checking...").setDisabled(true);
+          const status = await validateLicense(enteredKey);
+          btn.setButtonText("Activate").setDisabled(false);
+          if (status.valid) {
+            this.plugin.settings.licenseKey = enteredKey;
+            this.plugin.settings.licenseStatus = status;
+            this.plugin.settings.isPro = true;
+            await this.plugin.saveSettings();
+            new import_obsidian9.Notice("License activated. Premium features unlocked.");
+            this.close();
+            (_a = this.onActivated) == null ? void 0 : _a.call(this);
+          } else if (status.offline) {
+            this.showStatus("Could not reach the license server. Check your connection and try again.");
+          } else {
+            this.showStatus(status.message || "License key is invalid or expired. Check the key and try again.");
+          }
+        })();
+      })
+    );
+    this.statusEl = contentEl.createEl("p", { cls: "arcadia-publisher-license-status" });
+    new import_obsidian9.Setting(contentEl).addButton(
+      (btn) => btn.setButtonText("Get premium").onClick(() => {
+        window.open(PREMIUM_PURCHASE_URL, "_blank");
+      })
+    );
+  }
+  showStatus(message) {
+    var _a;
+    (_a = this.statusEl) == null ? void 0 : _a.setText(message);
+  }
+  onClose() {
+    this.contentEl.empty();
+  }
+};
+
 // src/main.ts
-var ArcadiaPublisherPlugin = class extends import_obsidian6.Plugin {
+var LICENSE_RECHECK_INTERVAL_MS = 60 * 60 * 1e3;
+var ArcadiaPublisherPlugin = class extends import_obsidian10.Plugin {
   constructor() {
     super(...arguments);
-    this.settings = DEFAULT_SETTINGS;
+    this.settings = { ...DEFAULT_SETTINGS };
+    this.offlineNoticeShown = false;
+    this.skippedNoticeShown = false;
+    this.batchRunning = false;
   }
   async onload() {
     await this.loadSettings();
@@ -1141,19 +1637,45 @@ var ArcadiaPublisherPlugin = class extends import_obsidian6.Plugin {
         if (!file || file.extension !== "md")
           return false;
         if (!checking) {
-          new ExportModal(this.app, file, this.settings).open();
+          new ExportModal(this.app, file, this).open();
         }
         return true;
       }
     });
+    this.addCommand({
+      id: "export-folder",
+      name: "Export folder...",
+      callback: () => {
+        if (!this.requirePremium(PREMIUM_FEATURES.batch))
+          return;
+        new FolderSuggestModal(this.app, (folder) => this.openBatchModal(folder)).open();
+      }
+    });
+    this.registerEvent(
+      this.app.workspace.on("file-menu", (menu, file) => {
+        if (!(file instanceof import_obsidian10.TFolder))
+          return;
+        menu.addItem(
+          (item) => item.setTitle("Export folder with Arcadia Publisher").setIcon("file-output").onClick(() => this.openBatchModal(file))
+        );
+      })
+    );
     this.addRibbonIcon("file-output", "Export note", () => {
       const file = this.app.workspace.getActiveFile();
       if (!file || file.extension !== "md") {
-        new import_obsidian6.Notice("Open a Markdown note to export it.");
+        new import_obsidian10.Notice("Open a Markdown note to export it.");
         return;
       }
-      new ExportModal(this.app, file, this.settings).open();
+      new ExportModal(this.app, file, this).open();
     });
+    this.app.workspace.onLayoutReady(() => {
+      void this.refreshLicenseIfStale();
+    });
+    this.registerInterval(
+      window.setInterval(() => {
+        void this.refreshLicenseIfStale();
+      }, LICENSE_RECHECK_INTERVAL_MS)
+    );
   }
   onunload() {
   }
@@ -1163,25 +1685,145 @@ var ArcadiaPublisherPlugin = class extends import_obsidian6.Plugin {
   async saveSettings() {
     await this.saveData(this.settings);
   }
+  /** True when premium features are available right now. */
+  isPremium() {
+    return isPremiumActive(this.settings);
+  }
+  /**
+   * Returns true when premium features are available. Otherwise shows
+   * the premium modal for the named feature and returns false.
+   */
+  requirePremium(featureName, onActivated) {
+    if (this.isPremium())
+      return true;
+    new PremiumModal(this.app, this, featureName, onActivated).open();
+    return false;
+  }
+  /** Settings that exports use: premium options fall back to free defaults without a license. */
+  exportSettings() {
+    return effectiveExportSettings(this.settings, this.isPremium());
+  }
+  /**
+   * Once per session, tell a free user which saved premium options were
+   * left out of an export.
+   */
+  noteSkippedOptions() {
+    if (this.isPremium() || this.skippedNoticeShown)
+      return;
+    const skipped = skippedPremiumOptions(this.settings);
+    if (skipped.length === 0)
+      return;
+    this.skippedNoticeShown = true;
+    new import_obsidian10.Notice(
+      `Arcadia Publisher: exported with the free options. Premium options not applied: ${skipped.join(", ")}.`,
+      8e3
+    );
+  }
+  openBatchModal(folder) {
+    if (!this.requirePremium(PREMIUM_FEATURES.batch))
+      return;
+    new BatchExportModal(this.app, this, folder).open();
+  }
   async exportFile(file, format) {
-    new import_obsidian6.Notice(`Exporting ${file.basename} to ${format.toUpperCase()}...`);
+    if (format === "html" && !this.requirePremium(PREMIUM_FEATURES.html))
+      return;
+    new import_obsidian10.Notice(`Exporting ${file.basename} to ${format.toUpperCase()}...`);
+    const settings = this.exportSettings();
     try {
-      let result;
-      if (format === "html") {
-        const exporter = new HTMLExporter(this.app, this.settings);
-        result = await exporter.export(file);
-      } else {
-        const exporter = new PDFExporter(this.app, this.settings);
-        result = await exporter.export(file);
-      }
+      const result = format === "html" ? await new HTMLExporter(this.app, settings).export(file) : await new PDFExporter(this.app, settings).export(file);
       if (result.success) {
-        new import_obsidian6.Notice(`Exported: ${result.outputPath}`, 5e3);
+        new import_obsidian10.Notice(`Exported: ${result.outputPath}`, 5e3);
+        this.noteSkippedOptions();
       } else {
-        new import_obsidian6.Notice(`Export failed: ${result.error}`, 8e3);
+        new import_obsidian10.Notice(`Export failed: ${result.error}`, 8e3);
       }
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
-      new import_obsidian6.Notice(`Export error: ${msg}`, 8e3);
+      new import_obsidian10.Notice(`Export error: ${msg}`, 8e3);
     }
+  }
+  /** Premium: export every note in a folder to PDF or HTML. */
+  async exportFolder(folder, format, includeSubfolders) {
+    if (!this.requirePremium(PREMIUM_FEATURES.batch))
+      return;
+    if (this.batchRunning) {
+      new import_obsidian10.Notice("A batch export is already running.");
+      return;
+    }
+    this.batchRunning = true;
+    try {
+      const result = await runBatchExport(
+        this.app,
+        this.exportSettings(),
+        folder,
+        format,
+        includeSubfolders
+      );
+      const total = result.exported + result.failed.length;
+      if (total === 0 && !result.cancelled) {
+        new import_obsidian10.Notice("No notes to export in that folder.");
+        return;
+      }
+      let message = `Batch export ${result.cancelled ? "cancelled" : "finished"}: ${result.exported} exported`;
+      if (result.failed.length > 0) {
+        message += `, ${result.failed.length} failed`;
+        console.error("Arcadia Publisher batch export failures:", result.failed);
+      }
+      new import_obsidian10.Notice(`${message}.`, result.failed.length > 0 ? 1e4 : 6e3);
+    } finally {
+      this.batchRunning = false;
+    }
+  }
+  /**
+   * Revalidates the stored license key when the cached status is stale.
+   * Network failure keeps the last successful validation and applies the
+   * offline grace period; it never deactivates a previously valid license
+   * outright.
+   */
+  async refreshLicenseIfStale() {
+    const key = this.settings.licenseKey.trim();
+    if (!key)
+      return;
+    const status = this.settings.licenseStatus;
+    if (status && isCacheValid(status))
+      return;
+    await this.refreshLicense();
+  }
+  async refreshLicense() {
+    var _a;
+    const key = this.settings.licenseKey.trim();
+    if (!key) {
+      if (this.settings.isPro || this.settings.licenseStatus) {
+        this.settings.isPro = false;
+        this.settings.licenseStatus = null;
+        await this.saveData(this.settings);
+      }
+      return null;
+    }
+    const previous = this.settings.licenseStatus;
+    const status = await validateLicense(key);
+    if (status.offline && previous) {
+      status.lastValidated = (_a = previous.lastValidated) != null ? _a : previous.valid ? previous.lastChecked : void 0;
+      status.customerEmail = previous.customerEmail;
+      status.expiresAt = previous.expiresAt;
+      status.instanceId = previous.instanceId;
+    }
+    this.settings.licenseStatus = status;
+    this.settings.isPro = status.valid;
+    await this.saveData(this.settings);
+    if (status.offline && !this.offlineNoticeShown) {
+      this.offlineNoticeShown = true;
+      const expiry = graceExpiryDate(status);
+      if (isPremiumActive(this.settings) && expiry) {
+        new import_obsidian10.Notice(
+          `Arcadia Publisher: license server unreachable. Premium features stay active until ${expiry.toLocaleDateString()}.`
+        );
+      } else if (previous == null ? void 0 : previous.lastValidated) {
+        new import_obsidian10.Notice(
+          "Arcadia Publisher: license server unreachable and the offline grace period has ended. Premium features are paused until the license can be revalidated."
+        );
+      }
+    }
+    return status;
   }
 };

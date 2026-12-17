@@ -1,4 +1,4 @@
-import { App, TFile, normalizePath } from "obsidian";
+import { App, TFile, TFolder, normalizePath } from "obsidian";
 import { ArcadiaPublisherSettings, ExportResult } from "./types";
 import { MarkdownProcessor } from "./markdown-processor";
 import { getDocumentCSS, getHTMLTemplate } from "./templates";
@@ -16,34 +16,19 @@ export class HTMLExporter {
 		try {
 			const processor = new MarkdownProcessor(this.app, this.settings);
 
-			// Get the processed body HTML
-			const bodyContent = await processor.process(file);
-
-			// Get the document CSS
-			const css = getDocumentCSS(this.settings);
-
-			// Build the title from frontmatter or filename
-			const rawContent = await this.app.vault.read(file);
-			const metadata = processor.getMetadata(rawContent, file);
-			const title = metadata.title;
+			// Render the body and read the title from frontmatter or filename
+			const { html: bodyContent, metadata } = await processor.process(file);
 
 			// Assemble full HTML document
-			const fullHTML = getHTMLTemplate(title, css, bodyContent);
+			const css = getDocumentCSS(this.settings);
+			const fullHTML = getHTMLTemplate(metadata.title, css, bodyContent);
 
-			// Ensure output directory exists
-			const outputDir = resolveOutputDir(this.settings.outputDir);
-			await ensureDirectory(this.app, outputDir);
-
-			// Write the file
-			const outputName = `${file.basename}.html`;
-			const outputPath = outputDir ? `${outputDir}/${outputName}` : outputName;
-
-			const existingFile = this.app.vault.getAbstractFileByPath(outputPath);
-			if (existingFile instanceof TFile) {
-				await this.app.vault.modify(existingFile, fullHTML);
-			} else {
-				await this.app.vault.create(outputPath, fullHTML);
-			}
+			const outputPath = await writeExport(
+				this.app,
+				this.settings.outputDir,
+				`${file.basename}.html`,
+				fullHTML
+			);
 
 			return {
 				success: true,
@@ -67,7 +52,44 @@ export function resolveOutputDir(outputDir: string): string {
 	const cleaned = (outputDir || "").trim().replace(/\\/g, "/");
 	if (!cleaned || cleaned === "/" || cleaned === ".") return "exports";
 	const normalized = normalizePath(cleaned);
+	if (normalized.split("/").some((part) => part === "..")) {
+		throw new Error("The output directory must be inside the vault.");
+	}
 	return normalized === "/" ? "" : normalized;
+}
+
+/**
+ * Write an export into the configured output directory, creating the
+ * directory if needed and replacing a previous export of the same name.
+ * Returns the vault-relative path that was written.
+ */
+export async function writeExport(
+	app: App,
+	outputDirSetting: string,
+	outputName: string,
+	data: string | ArrayBuffer
+): Promise<string> {
+	const outputDir = resolveOutputDir(outputDirSetting);
+	await ensureDirectory(app, outputDir);
+
+	const outputPath = normalizePath(outputDir ? `${outputDir}/${outputName}` : outputName);
+	const existing = app.vault.getAbstractFileByPath(outputPath);
+	if (existing && !(existing instanceof TFile)) {
+		throw new Error(`"${outputPath}" is a folder, not a file.`);
+	}
+
+	if (typeof data === "string") {
+		if (existing) {
+			await app.vault.modify(existing, data);
+		} else {
+			await app.vault.create(outputPath, data);
+		}
+	} else if (existing) {
+		await app.vault.modifyBinary(existing, data);
+	} else {
+		await app.vault.createBinary(outputPath, data);
+	}
+	return outputPath;
 }
 
 /** Create the directory chain if it does not exist yet. */
@@ -80,6 +102,9 @@ export async function ensureDirectory(app: App, path: string): Promise<void> {
 	for (const part of parts) {
 		current = current ? `${current}/${part}` : part;
 		const existing = app.vault.getAbstractFileByPath(current);
+		if (existing && !(existing instanceof TFolder)) {
+			throw new Error(`Cannot create output folder: "${current}" is a file.`);
+		}
 		if (!existing) {
 			try {
 				await app.vault.createFolder(current);

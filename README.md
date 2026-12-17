@@ -4,8 +4,8 @@
 
 Arcadia Publisher turns any note into a polished, shareable document. Export the active note to PDF or HTML with print-ready typography, embedded images, an optional table of contents, and a frontmatter title block, all from the ribbon or the command palette. Exports are self-contained: images are embedded directly in the output, so the file you send is the file people see.
 
-![Version](https://img.shields.io/badge/version-1.0.6-blue)
-![Obsidian](https://img.shields.io/badge/Obsidian-1.3.6+-purple)
+![Version](https://img.shields.io/badge/version-1.0.9-blue)
+![Obsidian](https://img.shields.io/badge/Obsidian-1.4.0+-purple)
 ![License](https://img.shields.io/badge/license-MIT-green)
 
 > Desktop only. PDF rendering uses the desktop app's built-in print engine.
